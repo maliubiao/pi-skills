@@ -1,0 +1,4 @@
+name: pi-memory-search
+display_name: Pi Memory Search
+short_description: Search and replay pi agent conversation history
+default_prompt: Search the pi agent's memory (~/.pi/agent/sessions) to recall past conversations, decisions, user preferences, errors, and development patterns.

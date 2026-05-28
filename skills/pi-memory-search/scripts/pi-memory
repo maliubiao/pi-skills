@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""
+pi-memory — Pi Agent 历史记忆检索 + 完整对话回放
+
+Usage:
+  pi-memory <keyword> [...]          关键词搜索用户消息
+  pi-memory --show <N>               查看第 N 条匹配的完整对话上下文
+  pi-memory --show <N> --radius 20   扩大上下文半径 (默认 8)
+  pi-memory --flow <N>               只看对话骨架 (user→tool calls→results, 无正文)
+  pi-memory --conversation <N>       查看整个 session 文件 (所有对话轮次)
+  pi-memory --stats <N>              查看匹配的 session 统计
+  pi-memory --projects               列出所有项目
+
+搜索模式:
+  pi-memory <kw>                     默认: 搜 user 消息 (用户意图)
+  pi-memory --all <kw>               搜所有角色 (user+assistant+toolResult)
+  pi-memory --tools <kw>             搜 tool call (查看 agent 用了哪些工具)
+  pi-memory --errors <kw>            只搜错误 (isError=true)
+  pi-memory --limit 10 <kw>          限制结果数
+"""
+import json, os, sys, subprocess, re
+from collections import Counter, defaultdict
+
+PI_DIR = os.path.expanduser("~/.pi/agent/sessions")
+CACHE = '/tmp/pi_memory_last_grep.json'
+
+# --- ANSI ---
+G = '\033[92m'; Y = '\033[93m'; C = '\033[96m'; M = '\033[95m'
+R = '\033[91m'; D = '\033[2m'; B = '\033[1m'; X = '\033[0m'
+HL = '\033[103m\033[30m'  # yellow bg highlight
+
+def project_name(fpath):
+    """Extract clean project name from session dir."""
+    name = fpath.split('/sessions/')[1].split('/')[0].strip('-')
+    for pf in ['Users-richard-code-', 'Users-richard-', 'Volumes-外置2T-', 'private-tmp-']:
+        if name.startswith(pf): name = name[len(pf):]
+    return name[:50]
+
+def conv_id(fpath):
+    """Generate a short conversation identifier."""
+    fname = os.path.basename(fpath)
+    # Extract date and short hash: 2026-05-21T07-11..._019e4960... → 05-21 07:11 / 019e4960
+    m = re.match(r'(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2}).*_([0-9a-f]{8})', fname)
+    if m:
+        return f"{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)} / {m.group(6)}"
+    return fname[:40]
+
+def rg_prefilter(keywords):
+    """ripgrep pre-filter for speed."""
+    pattern = '|'.join(re.escape(kw) for kw in keywords)
+    try:
+        result = subprocess.run(
+            ['rg', '-l', '--iglob', '*.jsonl', pattern, PI_DIR],
+            capture_output=True, text=True, timeout=10
+        )
+        return [f.strip() for f in result.stdout.split('\n') if f.strip()]
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        files = []
+        for root, dirs, fns in os.walk(PI_DIR):
+            for fn in fns:
+                if fn.endswith('.jsonl'):
+                    files.append(os.path.join(root, fn))
+        return files
+
+def grep_records(match_files, keywords, mode='user', limit=None):
+    """Search JSONL records. mode: user|all|tools|errors"""
+    matches = []
+    for fpath in match_files:
+        try:
+            with open(fpath, 'r') as fh:
+                for lno, line in enumerate(fh, 1):
+                    line = line.strip()
+                    if not line: continue
+                    lo = line.lower()
+                    if not all(kw.lower() in lo for kw in keywords): continue
+                    try:
+                        rec = json.loads(line)
+                    except: continue
+                    
+                    if rec.get('type') != 'message': continue
+                    msg = rec.get('message', {})
+                    role = msg.get('role', '')
+                    
+                    if mode == 'user' and role != 'user': continue
+                    if mode == 'errors' and not msg.get('isError'): continue
+                    
+                    if mode == 'tools':
+                        if role != 'assistant': continue
+                        found = False
+                        for c in msg.get('content', []):
+                            if c.get('type') == 'toolCall':
+                                name = c.get('name', '')
+                                args_s = json.dumps(c.get('arguments', {}))
+                                if all(kw.lower() in (name + args_s).lower() for kw in keywords):
+                                    found = True; break
+                        if not found: continue
+                    
+                    matches.append({
+                        'file': fpath, 'line': lno,
+                        'ts': rec.get('timestamp', '')[:19],
+                        'role': role,
+                        'rec': rec,
+                    })
+                    if limit and len(matches) >= limit:
+                        return matches
+        except Exception:
+            pass
+    return matches
+
+def read_session(filepath):
+    """Read full session JSONL into list of (lineno, record)."""
+    records = []
+    try:
+        with open(filepath) as fh:
+            for lno, line in enumerate(fh, 1):
+                line = line.strip()
+                if not line:
+                    records.append((lno, None))
+                    continue
+                try:
+                    records.append((lno, json.loads(line)))
+                except:
+                    records.append((lno, None))
+    except FileNotFoundError:
+        pass
+    return records
+
+def session_stats(records):
+    """Compute stats for a session."""
+    users = 0; assistants = 0; tool_results = 0; errors = 0
+    tool_names = Counter()
+    for _, rec in records:
+        if not rec or rec.get('type') != 'message': continue
+        msg = rec.get('message', {})
+        role = msg.get('role', '')
+        if role == 'user': users += 1
+        elif role == 'assistant':
+            assistants += 1
+            for c in msg.get('content', []):
+                if c.get('type') == 'toolCall':
+                    tool_names[c.get('name', '?')] += 1
+        elif role == 'toolResult':
+            tool_results += 1
+            if msg.get('isError'): errors += 1
+    return {
+        'user_msgs': users,
+        'assistant_msgs': assistants,
+        'tool_results': tool_results,
+        'errors': errors,
+        'error_rate': f"{errors/max(1,tool_results)*100:.0f}%" if tool_results else '0%',
+        'tools_used': tool_names.most_common(10),
+        'total': len(records),
+    }
+
+# ─── PRINT FUNCTIONS ───
+
+def print_matches(matches):
+    """Print grep results with rich conversation identification."""
+    # Group by conversation
+    by_conv = defaultdict(list)
+    for m in matches:
+        by_conv[m['file']].append(m)
+    
+    idx = 0
+    for fpath, ms in by_conv.items():
+        proj = project_name(fpath)
+        cid = conv_id(fpath)
+        fname = os.path.basename(fpath)
+        
+        # Quick session overview
+        records = read_session(fpath)
+        stats = session_stats(records)
+        
+        for m in ms:
+            idx += 1
+            role_tag = ''
+            if m['role'] == 'assistant':
+                role_tag = f'{Y}[assistant]{X} '
+            elif m['role'] == 'toolResult':
+                is_err = m['rec'].get('message', {}).get('isError', False)
+                role_tag = f'{R}[tool error]{X} ' if is_err else f'{G}[tool ok]{X} '
+            
+            # Extract text preview
+            msg = m['rec'].get('message', {})
+            preview = ''
+            for c in msg.get('content', []):
+                if c.get('type') == 'text':
+                    preview = c['text'].replace('\n', ' ')[:200]
+                elif c.get('type') == 'toolCall':
+                    preview = f"🔧 {c.get('name','?')}({json.dumps(c.get('arguments',{}))[:120]})"
+                elif c.get('type') == 'thinking':
+                    preview = f"💭 {c.get('thinking','')[:150]}"
+            
+            print(f"{G}[{idx}]{X} {B}{cid}{X}  {D}{m['ts']}{X}  L{m['line']}")
+            print(f"  {Y}📁 {proj}{X}")
+            print(f"  {D}Session: {stats['user_msgs']}Q/{stats['assistant_msgs']}A/{stats['tool_results']}tools/{stats['errors']}errs{X}")
+            print(f"  {role_tag}{preview}")
+            print()
+    
+    total = sum(len(v) for v in by_conv.values())
+    print(f"{D}── {len(by_conv)} conversations, {total} matches ──{X}")
+    if matches:
+        with open(CACHE, 'w') as f:
+            json.dump(matches[:200], f, ensure_ascii=False)
+        print(f"{D}Commands: --show N | --flow N | --conversation N | --stats N{X}")
+
+def render_record(lno, rec, highlight=False, compact=False):
+    """Render one record. compact=True for --flow mode."""
+    if rec is None:
+        return f"{D}···{X}" if not compact else None
+    
+    t = rec.get('type', '')
+    
+    if t == 'session':
+        if compact: return None
+        return f"{D}📁 SESSION  cwd={rec.get('cwd','?')}{X}"
+    if t == 'model_change':
+        if compact: return None
+        return f"{D}🔄 model={rec.get('provider','')}/{rec.get('modelId','')}{X}"
+    if t == 'thinking_level_change':
+        if compact: return None
+        return f"{D}🧠 Think:{rec.get('thinkingLevel','?')}{X}"
+    
+    if t == 'message':
+        msg = rec.get('message', {})
+        role = msg.get('role', '')
+        ts = rec.get('timestamp', '')[:19]
+        
+        if role == 'user':
+            for c in msg.get('content', []):
+                if c.get('type') == 'text':
+                    txt = c['text'].strip()
+                    if compact:
+                        return f"{C}👤 {txt[:120].replace(chr(10),' ')}{X}"
+                    if len(txt) > 800: txt = txt[:800] + '...'
+                    hl = f"{HL}{B}▶ MATCH ◀{X} " if highlight else ''
+                    return f"{hl}{C}{B}👤 USER{X} {D}{ts}{X}\n  {txt}"
+            return f"{C}👤 USER (non-text){X}"
+        
+        if role == 'assistant':
+            parts = []
+            for c in msg.get('content', []):
+                if c.get('type') == 'thinking':
+                    if compact: continue
+                    t2 = c.get('thinking', '')
+                    if len(t2) > 100: t2 = t2[:100] + '...'
+                    parts.append(f"  {D}💭 {t2}{X}")
+                elif c.get('type') == 'toolCall':
+                    name = c.get('name', '?')
+                    args_s = json.dumps(c.get('arguments', {}))
+                    if len(args_s) > 150: args_s = args_s[:150] + '...'
+                    if compact:
+                        parts.append(f"  {M}🔧 {name}{X}")
+                    else:
+                        parts.append(f"  {M}🔧 {name} {args_s}{X}")
+                elif c.get('type') == 'text':
+                    t2 = c['text'].strip()
+                    if compact:
+                        parts.append(f"  {Y}{t2[:150].replace(chr(10),' ')}{X}")
+                    else:
+                        if len(t2) > 300: t2 = t2[:300] + '...'
+                        parts.append(f"  {Y}💬 {t2}{X}")
+            
+            header = f"{Y}{B}🤖 ASSISTANT{X} {D}{ts}{X}"
+            if compact:
+                return header + '\n' + '\n'.join(parts)
+            return header + '\n' + '\n'.join(parts)
+        
+        if role == 'toolResult':
+            for c in msg.get('content', []):
+                if c.get('type') == 'text':
+                    txt = c['text'].strip()
+                    is_err = msg.get('isError', False)
+                    if compact:
+                        icon = f'{R}❌{X}' if is_err else f'{G}✓{X}'
+                        if is_err:
+                            return f"{icon} {D}{msg.get('toolName','?')}{X} {R}{txt[:100].replace(chr(10),' ')}{X}"
+                        return f"{icon} {D}{msg.get('toolName','?')}{X}"
+                    icon = f'{R}❌ FAIL{X}' if is_err else f'{G}✓ OK{X}'
+                    if len(txt) > 400: txt = txt[:400] + '...'
+                    if is_err:
+                        return f"{icon} {D}{msg.get('toolName','?')}{X} {D}{ts}{X}\n  {R}{txt}{X}"
+                    return f"{icon} {D}{msg.get('toolName','?')}{X} {D}{ts}{X}\n  {D}{txt}{X}"
+            return f"{D}📦 TOOL RESULT{X}"
+    
+    return f"{D}? {t}{X}"
+
+def do_show(index, radius=8):
+    """Show full conversation context around a match."""
+    if not os.path.exists(CACHE):
+        print(f"{R}No results. Run 'pi-memory <keywords>' first.{X}")
+        sys.exit(1)
+    with open(CACHE) as f:
+        matches = json.load(f)
+    idx = index - 1
+    if idx < 0 or idx >= len(matches):
+        print(f"{R}Index {index} out of range (1-{len(matches)}){X}")
+        sys.exit(1)
+    m = matches[idx]
+    
+    records = read_session(m['file'])
+    if not records:
+        print(f"{R}Cannot read session file{X}")
+        sys.exit(1)
+    
+    # Find match position
+    match_idx = next((i for i, (l, r) in enumerate(records) if l == m['line']), None)
+    if match_idx is None:
+        print(f"{R}Line not found{X}")
+        sys.exit(1)
+    
+    start = max(0, match_idx - radius)
+    end = min(len(records), match_idx + radius + 1)
+    
+    # Header
+    fname = os.path.basename(m['file'])
+    proj = project_name(m['file'])
+    cid = conv_id(m['file'])
+    stats = session_stats(records)
+    
+    print(f"\n{B}{'═'*70}{X}")
+    print(f"{B}  Conversation: {cid}{X}")
+    print(f"{B}  Project: {proj}{X}")
+    print(f"{B}  File: {fname}{X}")
+    print(f"{B}  Stats: {stats['user_msgs']}Q/{stats['assistant_msgs']}A/{stats['tool_results']}tools/{stats['errors']}errs (error rate {stats['error_rate']}){X}")
+    if stats['tools_used']:
+        print(f"{B}  Tools: {', '.join(f'{t}({c})' for t,c in stats['tools_used'][:8])}{X}")
+    print(f"{B}{'═'*70}{X}")
+    print(f"{D}  Showing records {records[start][0]}-{records[end-1][0]} (match at L{m['line']}){X}")
+    print(f"{B}{'═'*70}{X}\n")
+    
+    last_shown = start - 1
+    for i in range(start, end):
+        lno, rec = records[i]
+        if i > last_shown + 1:
+            skipped = i - last_shown - 1
+            print(f"  {D}  ... {skipped} records skipped ...{X}\n")
+        
+        is_match = (lno == m['line'])
+        rendered = render_record(lno, rec, highlight=is_match)
+        if rendered:
+            print(f"  {D}L{lno:5d}{X} {rendered}")
+            print()
+        last_shown = i
+    
+    print(f"{D}── Use --show {index} --radius 20 for wider context ──{X}")
+
+def do_flow(index):
+    """Show conversation skeleton (user → tools → results)."""
+    if not os.path.exists(CACHE):
+        print(f"{R}No results. Run 'pi-memory <keywords>' first.{X}")
+        sys.exit(1)
+    with open(CACHE) as f:
+        matches = json.load(f)
+    idx = index - 1
+    if idx < 0 or idx >= len(matches):
+        print(f"{R}Index out of range{X}")
+        sys.exit(1)
+    m = matches[idx]
+    
+    records = read_session(m['file'])
+    if not records: sys.exit(1)
+    
+    fname = os.path.basename(m['file'])
+    cid = conv_id(m['file'])
+    proj = project_name(m['file'])
+    stats = session_stats(records)
+    
+    print(f"\n{B}══ Conversation Flow: {cid} ({proj}){X}")
+    print(f"{D}   {stats['user_msgs']}Q/{stats['assistant_msgs']}A/{stats['tool_results']}tools/{stats['errors']}errs{X}\n")
+    
+    for lno, rec in records:
+        rendered = render_record(lno, rec, compact=True)
+        if rendered:
+            marker = f"{HL}▶{X}" if lno == m['line'] else " "
+            print(f"  {marker} {D}L{lno:5d}{X} {rendered}")
+    
+    print(f"\n{D}── Use --show {index} for full details ──{X}")
+
+def do_conversation(index):
+    """Show the entire session file."""
+    if not os.path.exists(CACHE):
+        print(f"{R}No results. Run 'pi-memory <keywords>' first.{X}")
+        sys.exit(1)
+    with open(CACHE) as f:
+        matches = json.load(f)
+    idx = index - 1
+    if idx < 0 or idx >= len(matches):
+        print(f"{R}Index out of range{X}")
+        sys.exit(1)
+    m = matches[idx]
+    # Override radius to show everything
+    import types
+    # Simple hack: set radius very large
+    do_show(index, radius=99999)
+
+def do_stats(index):
+    """Show session statistics."""
+    if not os.path.exists(CACHE):
+        print(f"{R}No results. Run 'pi-memory <keywords>' first.{X}")
+        sys.exit(1)
+    with open(CACHE) as f:
+        matches = json.load(f)
+    idx = index - 1
+    if idx < 0 or idx >= len(matches):
+        print(f"{R}Index out of range{X}")
+        sys.exit(1)
+    m = matches[idx]
+    
+    records = read_session(m['file'])
+    stats = session_stats(records)
+    fname = os.path.basename(m['file'])
+    cid = conv_id(m['file'])
+    proj = project_name(m['file'])
+    
+    print(f"\n{B}══ Session Stats: {cid}{X}")
+    print(f"{B}  Project: {proj}{X}")
+    print(f"{B}  File: {fname}{X}")
+    print(f"\n  {B}Messages:{X}")
+    print(f"    User queries:     {stats['user_msgs']}")
+    print(f"    Assistant msgs:   {stats['assistant_msgs']}")
+    print(f"    Tool results:     {stats['tool_results']}")
+    print(f"    Tool errors:      {stats['errors']} ({stats['error_rate']})")
+    print(f"    Total lines:      {stats['total']}")
+    print(f"\n  {B}Tools Used:{X}")
+    for tool, cnt in stats['tools_used']:
+        bar = '█' * min(40, cnt)
+        print(f"    {tool:<25s} {cnt:4d} {bar}")
+    
+    # Show session metadata
+    for lno, rec in records:
+        if rec and rec.get('type') == 'session':
+            print(f"\n  {B}Session Info:{X}")
+            print(f"    CWD: {rec.get('cwd','?')}")
+            print(f"    Started: {rec.get('timestamp','')[:19]}")
+            break
+    
+    # Time span
+    first_ts = None; last_ts = None
+    for _, rec in records:
+        if rec and 'timestamp' in rec:
+            if not first_ts: first_ts = rec['timestamp']
+            last_ts = rec['timestamp']
+    if first_ts and last_ts:
+        print(f"    Duration: {first_ts[:19]} → {last_ts[:19]}")
+
+def do_projects():
+    projects = defaultdict(lambda: [0, 0])
+    for root, dirs, _ in os.walk(PI_DIR):
+        for d in dirs:
+            if not d.startswith('--'): continue
+            proj = project_name(os.path.join(root, d))
+            jf = [f for f in os.listdir(os.path.join(root, d)) if f.endswith('.jsonl')]
+            projects[proj][0] += len(jf)
+            projects[proj][1] += sum(os.path.getsize(os.path.join(root, d, f)) for f in jf)
+    
+    total_f = sum(v[0] for v in projects.values())
+    total_s = sum(v[1] for v in projects.values())
+    print(f"\n{B}{'Project':<48s} {'Sessions':>8s}  {'Size':>8s}{X}")
+    print(f"{'─'*70}")
+    for proj in sorted(projects, key=lambda x: -x[1][1]):
+        n, sz = projects[proj]
+        print(f"  {proj:<46s} {n:>8d}  {sz/1024/1024:>7.1f} MB")
+    print(f"{'─'*70}")
+    print(f"  {'TOTAL':<46s} {total_f:>8d}  {total_s/1024/1024:>7.1f} MB")
+
+def main():
+    args = sys.argv[1:]
+    if not args or '--help' in args or '-h' in args:
+        print(__doc__)
+        sys.exit(0)
+    
+    # --- Sub-commands ---
+    cmd = args[0]
+    
+    if cmd == '--projects':
+        do_projects()
+        return
+    
+    if cmd in ('--show', '--flow', '--conversation', '--stats'):
+        idx = int(args[1]) if len(args) > 1 else 1
+        
+        # Parse --radius
+        radius = 8
+        for i, a in enumerate(args):
+            if a == '--radius' and i + 1 < len(args):
+                radius = int(args[i + 1])
+        
+        if cmd == '--show':
+            do_show(idx, radius)
+        elif cmd == '--flow':
+            do_flow(idx)
+        elif cmd == '--conversation':
+            do_conversation(idx)
+        elif cmd == '--stats':
+            do_stats(idx)
+        return
+    
+    # --- Search mode ---
+    mode = 'user'
+    limit = None
+    keywords = []
+    
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '--all':
+            mode = 'all'
+        elif a == '--tools':
+            mode = 'tools'
+        elif a == '--errors':
+            mode = 'errors'
+        elif a == '--limit' and i + 1 < len(args):
+            i += 1; limit = int(args[i])
+        elif a == '--':
+            i += 1  # rest are keywords
+            keywords.extend(args[i:])
+            break
+        else:
+            keywords.append(a)
+        i += 1
+    
+    if not keywords:
+        print(f"{R}No keywords.{X}")
+        sys.exit(1)
+    
+    print(f"{D}🔍 Searching {mode}: {', '.join(keywords)}{X}")
+    
+    match_files = rg_prefilter(keywords)
+    print(f"{D}   rg pre-filter: {len(match_files)} files{X}")
+    
+    matches = grep_records(match_files, keywords, mode, limit)
+    
+    if not matches:
+        # Fallback: try all files
+        print(f"{D}   retrying without rg pre-filter...{X}")
+        all_files = []
+        for root, dirs, fns in os.walk(PI_DIR):
+            for fn in fns:
+                if fn.endswith('.jsonl'):
+                    all_files.append(os.path.join(root, fn))
+        matches = grep_records(all_files, keywords, mode, limit)
+    
+    if not matches:
+        print(f"{R}No matches.{X}")
+        sys.exit(0)
+    
+    print_matches(matches)
+
+if __name__ == '__main__':
+    main()
